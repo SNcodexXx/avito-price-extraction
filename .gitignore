@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.csv
+*.zip
+*.pkl
+*.npy
+*.cbm
+selected_models.json
