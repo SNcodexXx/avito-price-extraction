@@ -1,3 +1,7 @@
+import csv
+import json
+import re
+
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import normalize
@@ -75,3 +79,47 @@ def quality_scores(data, base_scores, vectors, training_rows, prediction_rows):
     repeated = np.bincount(groups, weights=realty_scores)[groups] - realty_scores
     scores[realty_rows] += 0.12 * (1 - realty_scores) * np.clip(repeated, 0, 0.75)
     return scores
+
+
+BUDGET_QUESTION = re.compile(
+    r"\b(?:како(?:й|го|му)|на каку(?:ю|ю сумму)|сколько|в как(?:ой|ую))\s+"
+    r"(?:\w+\s+){0,4}(?:бюджет\w*|сумм\w*|рассчитыва\w*|готов\w*\s+(?:заплатить|потратить))|"
+    r"\bбюджет\s+како(?:й|го)|\bсколько\s+готов\w*\s+(?:дать|заплатить|потратить)",
+    re.IGNORECASE,
+)
+NO_ANSWER = re.compile(
+    r"\b(?:не знаю|не определил\w*|затрудняюсь|а у вас|сколько у вас|скажет\w*)\b",
+    re.IGNORECASE,
+)
+BUDGET_REPLY_START = re.compile(
+    r"^\s*(?:(?:ну|думаю|до|около|где-то|примерно|для начала|максимум|пока|за)\s+){0,5}$",
+    re.IGNORECASE,
+)
+
+
+def budget_reply_scores(data, scores, split, filepath):
+    with filepath.open(encoding="utf-8", newline="") as f:
+        rows = {
+            r["chat_id"]: json.loads(r["payload"])
+            for r in csv.DictReader(f)
+            if r["vertical"] == "Services"
+        }
+    result = np.zeros(len(data.spans), dtype=bool)
+    for k in np.flatnonzero(
+        data.rows_for(split) & (data.categories[:, 0] == "Services")
+    ):
+        message, _, start, _, _ = data.spans[k]
+        turns = rows[data.chats[data.chat_index[k]][1]]
+        if (
+            message == 0
+            or not turns[message - 1]["side"]
+            or not BUDGET_QUESTION.search(turns[message - 1]["text"])
+        ):
+            continue
+        reply = turns[message]["text"]
+        if NO_ANSWER.search(reply) or not BUDGET_REPLY_START.fullmatch(reply[:start]):
+            continue
+        result[k] = True
+    adjusted = scores.copy()
+    adjusted[result] += 0.20 * (1 - adjusted[result])
+    return adjusted

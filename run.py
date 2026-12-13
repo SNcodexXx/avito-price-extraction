@@ -5,7 +5,7 @@ from pathlib import Path
 
 from evaluate import apply_thresholds, best_candidates, evaluate, tune_thresholds
 from model import load_candidates
-from quality import QUALITY_MODEL, quality_scores
+from quality import QUALITY_MODEL, budget_reply_scores, quality_scores
 from train import add_text_features, fit_classic, text_scores
 
 SPLITS = ("train", "val", "test")
@@ -79,7 +79,9 @@ def write_submission(dialogs, thresholds, test_path, output_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train on the task CSVs and write one prediction for each test chat.")
+    parser = argparse.ArgumentParser(
+        description="Train on the task CSVs and write one prediction for each test chat."
+    )
     parser.add_argument(
         "data_dir", type=Path, help="Directory with train.csv, val.csv and test.csv"
     )
@@ -91,9 +93,16 @@ def main():
         action="store_true",
         help="Add the validated category-specific adjustments",
     )
+    parser.add_argument(
+        "--budget-reply",
+        action="store_true",
+        help="Include the Services budget-reply experiment",
+    )
     parser.add_argument("--encoder", default="cointegrated/rubert-tiny2")
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
+    if args.budget_reply and not args.quality:
+        parser.error("--budget-reply requires --quality")
     paths = data_paths(args.data_dir)
     data = load_candidates(paths)
     vectors = None
@@ -113,7 +122,12 @@ def main():
     model_name = "CatBoost" if vectors is None else "CatBoost + RuBERT"
     if args.quality:
         model_name = QUALITY_MODEL
-    dialogs = dialogue_predictions(data, validation[model_name], "val")
+    validation_scores = validation[model_name]
+    if args.budget_reply:
+        validation_scores = budget_reply_scores(
+            data, validation_scores, "val", paths["val"]
+        )
+    dialogs = dialogue_predictions(data, validation_scores, "val")
     thresholds = tune_thresholds(dialogs)
     print(evaluate(dialogs, thresholds).to_string(index=False))
 
@@ -124,7 +138,10 @@ def main():
         threads=args.threads,
         quality=args.quality,
     )
-    dialogs = dialogue_predictions(data, final[model_name], "test")
+    test_scores = final[model_name]
+    if args.budget_reply:
+        test_scores = budget_reply_scores(data, test_scores, "test", paths["test"])
+    dialogs = dialogue_predictions(data, test_scores, "test")
     write_submission(dialogs, thresholds, paths["test"], args.data_dir / "answer.csv")
 
 
