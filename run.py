@@ -7,6 +7,7 @@ from pathlib import Path
 
 from evaluate import apply_thresholds, best_candidates, evaluate, tune_thresholds
 from model import load_candidates
+from quality import QUALITY_MODEL, quality_scores
 from train import add_text_features, fit_classic, text_scores
 
 SPLITS = ("train", "val", "test")
@@ -20,7 +21,9 @@ def data_paths(directory):
     return paths
 
 
-def fit_scores(data, training_rows, validation_rows=None, vectors=None, threads=2):
+def fit_scores(
+    data, training_rows, validation_rows=None, vectors=None, threads=2, *, quality=False
+):
     text, amount_index = text_scores(data, training_rows)
     features = add_text_features(data.numeric, text, data.chat_index, amount_index)
     classic = fit_classic(data, features, training_rows, validation_rows, threads)
@@ -31,7 +34,17 @@ def fit_scores(data, training_rows, validation_rows=None, vectors=None, threads=
         neural = fit_neural(
             vectors, features, data.matches_target, training_rows, threads
         )
-        scores["CatBoost + RuBERT"] = (classic + neural) / 2
+        base = (classic + neural) / 2
+        scores["CatBoost + RuBERT"] = base
+        if quality:
+            prediction_rows = (
+                validation_rows
+                if validation_rows is not None
+                else data.rows_for("test")
+            )
+            scores[QUALITY_MODEL] = quality_scores(
+                data, base, vectors, training_rows, prediction_rows
+            )
     return scores
 
 
@@ -75,27 +88,43 @@ def main():
     parser.add_argument(
         "--neural", action="store_true", help="Use RuBERT alongside CatBoost"
     )
+    parser.add_argument(
+        "--quality",
+        action="store_true",
+        help="Add the validated category-specific adjustments",
+    )
     parser.add_argument("--encoder", default="cointegrated/rubert-tiny2")
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
     paths = data_paths(args.data_dir)
     data = load_candidates(paths)
     vectors = None
-    if args.neural:
+    if args.neural or args.quality:
         from neural import encode_candidates
 
         vectors = encode_candidates(data, args.encoder, args.threads)
 
     validation = fit_scores(
-        data, data.rows_for("train"), data.rows_for("val"), vectors, args.threads
+        data,
+        data.rows_for("train"),
+        data.rows_for("val"),
+        vectors,
+        args.threads,
+        quality=args.quality,
     )
-    model_name = "CatBoost + RuBERT" if args.neural else "CatBoost"
+    model_name = "CatBoost" if vectors is None else "CatBoost + RuBERT"
+    if args.quality:
+        model_name = QUALITY_MODEL
     dialogs = dialogue_predictions(data, validation[model_name], "val")
     thresholds = tune_thresholds(dialogs)
     print(evaluate(dialogs, thresholds).to_string(index=False))
 
     final = fit_scores(
-        data, data.rows_for("train", "val"), vectors=vectors, threads=args.threads
+        data,
+        data.rows_for("train", "val"),
+        vectors=vectors,
+        threads=args.threads,
+        quality=args.quality,
     )
     dialogs = dialogue_predictions(data, final[model_name], "test")
     write_submission(dialogs, thresholds, paths["test"], args.data_dir / "answer.csv")
