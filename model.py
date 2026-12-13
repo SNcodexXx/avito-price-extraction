@@ -1,5 +1,3 @@
-"""Extract exact price fragments and describe their context."""
-
 import csv
 import json
 import re
@@ -50,7 +48,6 @@ VERTICALS = ["Goods", "Transport", "Realty", "Services"]
 
 
 def conversation_features(messages, vertical):
-    # Leave buyer text intact for output. Normalized copies are used only for the models.
     messages_text = [m["text"] or "" for m in messages]
     sides = [bool(m["side"]) for m in messages]
     normalized = [normalize(s) for s in messages_text]
@@ -114,7 +111,6 @@ def conversation_features(messages, vertical):
         number_match = re.search(NUMBER_PATTERN, fragment)
         suffix = fragment[number_match.end() :].lower().strip() if number_match else ""
         head = re.search(r"[а-яa-zё]+", fragment, re.IGNORECASE)
-        # Summarize nearby turns, retaining offer, rejection, and counteroffer cues.
         earlier_sellers = [z for z in reversed(sellers) if z < message_idx]
         later_sellers = [z for z in sellers if z > message_idx]
         earlier_buyers = [z for z in reversed(buyers) if z < message_idx]
@@ -158,7 +154,6 @@ def conversation_features(messages, vertical):
             if (z, variant_anchor) != (message_idx, anchor)
         ]
         numeric = [
-            # Conversation and candidate position.
             VERTICALS.index(vertical),
             len(messages_text),
             len(buyers),
@@ -179,7 +174,6 @@ def conversation_features(messages, vertical):
             fragment.count("."),
             fragment.count(","),
             len(suffix),
-            # Formatting and numeric value.
             sum(c.isdigit() for c in fragment),
             fragment[-1] == ".",
             fragment[-1].isdigit(),
@@ -209,7 +203,6 @@ def conversation_features(messages, vertical):
             len(WORD_TOKEN.findall(GREETING_WORDS.sub("", left + " " + right))),
             sum(x.isdigit() for x in left_window),
             sum(x.isdigit() for x in right_window),
-            # Competing amounts and alternative boundaries.
             len(buyer_candidates),
             len(buyer_groups),
             anchor_order[message_idx, anchor],
@@ -259,7 +252,6 @@ def conversation_features(messages, vertical):
                 for key, variants in variants_by_anchor.items()
                 if key != (message_idx, anchor)
             ),
-            # Nearby buyer and seller turns.
             prev_seller_idx >= 0,
             next_seller_idx >= 0,
             message_idx - prev_seller_idx if earlier_sellers else -1,
@@ -275,7 +267,6 @@ def conversation_features(messages, vertical):
             len(WORD_TOKEN.findall(prev_seller)),
             len(WORD_TOKEN.findall(next_seller)),
         ]
-        # Compare the amount with the numbers in the four nearby turns.
         for other in (prev_seller_idx, next_seller_idx, prev_buyer_idx, next_buyer_idx):
             turn_amounts = message_amounts[other] if other >= 0 else []
             amount_gaps = [

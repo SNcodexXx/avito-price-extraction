@@ -1,5 +1,3 @@
-"""RuBERT representations and two small neural classifiers."""
-
 import numpy as np
 from sklearn.preprocessing import StandardScaler
 
@@ -7,7 +5,6 @@ MODEL_NAME = "cointegrated/rubert-tiny2"
 
 
 def encode_candidates(data, model_name=MODEL_NAME, threads=2):
-    """Fixed RuBERT representations of the candidate and the nearby seller turns."""
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -55,7 +52,6 @@ def encode_candidates(data, model_name=MODEL_NAME, threads=2):
         tokenizer.mask_token_id,
     )
     for i, (before, after, prev, nxt, shape) in enumerate(zip(*ids)):
-        # Keep the offer in the middle even if the original message is very long.
         prefix = (
             [cls] + vert_ids[data.categories[i, 0]] + prev[:7] + [sep] + before[-13:]
         )
@@ -93,7 +89,6 @@ def encode_candidates(data, model_name=MODEL_NAME, threads=2):
 
 
 def head_predictions(vectors, features, labels, train_mask, threads=2, seed=201):
-    """Train a small neural classifier while keeping the language model frozen."""
     import torch
     from torch import nn
 

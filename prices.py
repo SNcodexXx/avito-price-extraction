@@ -1,10 +1,7 @@
-"""Find alternative price boundaries while retaining the original text offsets."""
-
 import math
 import re
 
 HORIZONTAL_SPACE = r"[ \t\u00a0\u202f]"
-# Prefer complete groups, while retaining alternate interpretations of ambiguous separators.
 NUMBER_PATTERN = rf"\d+(?:(?:{HORIZONTAL_SPACE}+|[.:,’\x27]{HORIZONTAL_SPACE}*)\d{{3}}(?!\d))*(?:[,.]\d+)?"
 DIGIT_AMOUNT = re.compile(rf"(?<!\d){NUMBER_PATTERN}")
 NUMBER_WORDS = (
@@ -98,7 +95,6 @@ def extract_spans(raw):
 
     for match in DIGIT_AMOUNT.finditer(text):
         start, stop = match.span()
-        # A spaced group of digits sometimes represents separate amounts.
         chunks = list(DIGIT_RUN.finditer(match[0]))
         starts = [start]
         starts.extend(

@@ -1,5 +1,3 @@
-"""Train on the task CSVs and write one prediction for each test chat."""
-
 import argparse
 import csv
 import json
@@ -81,7 +79,7 @@ def write_submission(dialogs, thresholds, test_path, output_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Train on the task CSVs and write one prediction for each test chat.")
     parser.add_argument(
         "data_dir", type=Path, help="Directory with train.csv, val.csv and test.csv"
     )

@@ -1,5 +1,3 @@
-"""Word TF-IDF baseline used as a point of comparison."""
-
 import csv
 import json
 import re

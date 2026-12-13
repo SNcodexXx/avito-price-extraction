@@ -1,5 +1,3 @@
-"""One prediction per chat, with the exact-match F1 used by the task."""
-
 import numpy as np
 import pandas as pd
 
@@ -52,7 +50,6 @@ def evaluate(dialogs, thresholds):
 
 
 def tune_thresholds(dialogs):
-    """Pick a threshold per category, favoring a stable range of scores."""
     thresholds = {}
     for vertical in VERTICALS:
         group = dialogs.loc[dialogs["vertical"] == vertical]

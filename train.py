@@ -1,5 +1,3 @@
-"""Train text models and combine their predictions with structured features."""
-
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier
@@ -11,7 +9,6 @@ CHAR_NGRAMS = {"analyzer": "char", "ngram_range": (2, 5)}
 LONG_CHAR_NGRAMS = {"analyzer": "char", "ngram_range": (1, 6)}
 WORD_NGRAMS = {"token_pattern": r"(?u)[\w#@]+|[^\s\w]", "ngram_range": (1, 3)}
 
-# Each entry specifies the text view, label, vocabulary limit and regularization.
 TEXT_MODELS = [
     (0, "span", CHAR_NGRAMS, 170_000, 6),
     (0, "span", WORD_NGRAMS, 90_000, 5),
@@ -28,7 +25,6 @@ TEXT_MODELS = [
 
 
 def training_units(data):
-    """Map each candidate to its written span, underlying amount, and chat."""
     amount_keys = {}
     amount_index = np.asarray(
         [
@@ -68,7 +64,6 @@ def training_units(data):
 
 
 def text_scores(data, training_rows):
-    """Train by chat folds so training candidates get out-of-fold predictions."""
     units, amount_index = training_units(data)
     training_chats = np.unique(data.chat_index[training_rows])
     folds = np.full(len(data.chats), -1)
@@ -107,7 +102,6 @@ def text_scores(data, training_rows):
 
 
 def add_text_features(numeric, scores, chat_index, amount_index):
-    """Describe how each text score compares with other candidates in the chat."""
     amount_counts = np.bincount(amount_index)
     amount_chat = np.empty(len(amount_counts), dtype=int)
     amount_chat[amount_index] = chat_index
@@ -144,7 +138,6 @@ def add_text_features(numeric, scores, chat_index, amount_index):
 
 
 def fit_classic(data, features, training_rows, validation_rows=None, threads=2):
-    """Average two CatBoost classifiers with and without categorical features."""
     frame = pd.DataFrame(features)
     for offset, category in enumerate(data.categories.T, start=features.shape[1]):
         frame[offset] = category

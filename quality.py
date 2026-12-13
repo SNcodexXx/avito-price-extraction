@@ -1,5 +1,3 @@
-"""Small additions to the ensemble, selected on the validation dialogs."""
-
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import normalize
@@ -9,7 +7,6 @@ QUALITY_MODEL = "CatBoost + RuBERT + похожие примеры"
 
 
 def nearest_price_scores(data, vectors, training_rows, prediction_rows):
-    """Use one labeled example per neighboring chat from the same category."""
     with threadpool_limits(limits=1):
         pca = PCA(n_components=128, svd_solver="randomized", random_state=427)
         pca.fit(vectors[training_rows])
@@ -63,7 +60,6 @@ def quality_scores(data, base_scores, vectors, training_rows, prediction_rows):
         0.90 * base_scores[with_neighbors] + 0.10 * nearest[with_neighbors]
     )
 
-    # Repeating the same written price is a small positive signal in Realty.
     realty_rows = np.flatnonzero(prediction_rows & (vertical == "Realty"))
     price_groups = {}
     groups = np.array(
