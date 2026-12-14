@@ -3,6 +3,7 @@ import csv
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,158 +64,115 @@ def extract_spans(raw):
     text = NON_PRICE_TEXT.sub(lambda match: " " * len(match[0]), raw)
     spans = {}
 
-    def add_span(start, stop, anchor, kind):
-        if (
-            stop > start
-            and raw[start:stop].strip() == raw[start:stop]
-            and stop - start < 72
-        ):
-            spans.setdefault((start, stop), (anchor, kind))
+    def add(start, end, anchor, kind):
+        if 0 < end - start < 72 and raw[start:end].strip() == raw[start:end]:
+            spans.setdefault((start, end), (anchor, kind))
 
-    def add_price_variants(start, stop, anchor, kind):
-        add_span(start, stop, anchor, kind)
-        if raw[stop : stop + 1] == ".":
-            add_span(start, stop + 1, anchor, kind)
-        unit_match = PRICE_UNIT.match(text, stop)
-        ends = [stop]
-        if unit_match:
-            for match in re.finditer(
-                r"[A-Za-zА-Яа-яЁё]+|[₽€$]", text[stop : unit_match.end()]
-            ):
-                end = stop + match.end()
-                if end < unit_match.end() and end > 0 and text[end : end + 1].isalpha():
+    def variants(start, end, anchor, kind):
+        add(start, end, anchor, kind)
+        if raw[end:end + 1] == ".":
+            add(start, end + 1, anchor, kind)
+
+        unit = PRICE_UNIT.match(text, end)
+        last = end
+        if unit:
+            for word in re.finditer(r"[A-Za-zА-Яа-яЁё]+|[₽€$]", text[end:unit.end()]):
+                stop = end + word.end()
+                if stop < unit.end() and text[stop:stop + 1].isalpha():
                     continue
-                add_span(start, end, anchor, kind)
-                ends.append(end)
-                if text[end : end + 1] == ".":
-                    add_span(start, end + 1, anchor, kind)
-            end = unit_match.end()
-            if text[stop:end].strip(" .").lower() in (
-                "млн",
-                "м",
-                "мил",
-                "тыс",
-                "тысяч",
-                "мл",
-                "лям",
-                "л",
-                "миллион",
-            ):
-                more = SECOND_AMOUNT.match(text, end)
-                if more:
-                    add_span(start, more.end(), anchor, kind + 2)
-        for end in (ends[0], ends[-1]):
-            tail = PAYMENT_SUFFIX.match(text, end)
+                add(start, stop, anchor, kind)
+                last = stop
+                if text[stop:stop + 1] == ".":
+                    add(start, stop + 1, anchor, kind)
+            scale = text[end:unit.end()].strip(" .").lower()
+            if scale in {"млн", "м", "мил", "тыс", "тысяч", "мл", "лям", "л", "миллион"}:
+                rest = SECOND_AMOUNT.match(text, unit.end())
+                if rest:
+                    add(start, rest.end(), anchor, kind + 2)
+
+        for stop in (end, last):
+            tail = PAYMENT_SUFFIX.match(text, stop)
             if tail:
-                add_span(start, tail.end(), anchor, kind + 2)
-        return ends[-1]
+                add(start, tail.end(), anchor, kind + 2)
+        return last
 
     for match in DIGIT_AMOUNT.finditer(text):
-        start, stop = match.span()
+        start, end = match.span()
         chunks = list(DIGIT_RUN.finditer(match[0]))
-        starts = [start]
-        starts.extend(
-            start + part.start()
-            for part in chunks[1:]
+        starts = [start] + [
+            start + part.start() for part in chunks[1:]
             if match[0][part.start() - 1] in " \t\u00a0\u202f"
-        )
-        for variant_start in starts:
-            end = add_price_variants(variant_start, stop, start, 0)
+        ]
+        for first in starts:
+            stop = variants(first, end, start, 0)
             for part in chunks[:-1]:
                 boundary = start + part.end()
-                if boundary > variant_start and (
-                    text[boundary].isspace()
-                    or (text[boundary] in ".,:" and len(chunks) > 2)
+                if boundary > first and (
+                    text[boundary].isspace() or (text[boundary] in ".,:" and len(chunks) > 2)
                 ):
-                    add_price_variants(variant_start, boundary, start, 1)
-        if len(chunks) == 1 or len(chunks) == 2:
-            end = add_price_variants(start, stop, start, 0)
-        separator = RANGE_SEPARATOR.match(text, end)
-        if separator:
-            upper_bound = DIGIT_AMOUNT.match(text, separator.end())
-            if upper_bound:
-                range_end = upper_bound.end()
-                add_span(start, range_end, start, 3)
-                unit_match = PRICE_UNIT.match(text, range_end)
-                if unit_match:
-                    add_span(start, unit_match.end(), start, 3)
+                    variants(first, boundary, start, 1)
+        separator = RANGE_SEPARATOR.match(text, stop)
+        upper = DIGIT_AMOUNT.match(text, separator.end()) if separator else None
+        if upper:
+            add(start, upper.end(), start, 3)
+            unit = PRICE_UNIT.match(text, upper.end())
+            if unit:
+                add(start, unit.end(), start, 3)
+
     for match in WORD_AMOUNT.finditer(text):
-        start, stop = match.span()
+        start, end = match.span()
         for word_index in range(5):
-            end = add_price_variants(start, stop, start, 5)
-            if end > stop and (
-                "миллион" in text[start:stop].lower()
-                or "тысяч" in text[start:end].lower()
-            ):
-                stop = end
-            gap = re.match(rf"{HORIZONTAL_SPACE}+", text[stop:])
+            stop = variants(start, end, start, 5)
+            if stop > end and ("миллион" in text[start:end].lower() or "тысяч" in text[start:stop].lower()):
+                end = stop
+            gap = re.match(rf"{HORIZONTAL_SPACE}+", text[end:])
             if not gap:
                 break
-            next_word = WORD_AMOUNT.match(text, stop + gap.end())
-            if not next_word:
-                if word_index == 0 and re.match(
-                    r"мил|лям|тыс|лимон", text[start:stop], re.IGNORECASE
-                ):
-                    next_number = re.match(
-                        rf"(?:за{HORIZONTAL_SPACE}+)?{NUMBER_PATTERN}",
-                        text[stop + gap.end() :],
-                    )
-                    if next_number:
-                        add_price_variants(
-                            start, stop + gap.end() + next_number.end(), start, 7
-                        )
-                break
-            stop = next_word.end()
-    return sorted(
-        (start, stop, anchor, k) for (start, stop), (anchor, k) in spans.items()
-    )
+            next_pos = end + gap.end()
+            next_word = WORD_AMOUNT.match(text, next_pos)
+            if next_word:
+                end = next_word.end()
+                continue
+            if word_index == 0 and re.match(r"мил|лям|тыс|лимон", text[start:end], re.IGNORECASE):
+                number = re.match(rf"(?:за{HORIZONTAL_SPACE}+)?{NUMBER_PATTERN}", text[next_pos:])
+                if number:
+                    variants(start, next_pos + number.end(), start, 7)
+            break
+    return [(start, end, *spans[start, end]) for start, end in sorted(spans)]
 
 
 def price_value(fragment):
     fragment = fragment.lower()
-    number_match = re.search(NUMBER_PATTERN, fragment)
-    word_match = WORD_AMOUNT.match(fragment)
-    unit_kind = 0
-    if not number_match:
-        if word_match:
-            unit_kind = (
-                2
-                if re.match(r"мил|лям|лимон|миль|полмил", fragment)
-                else 1
-                if re.match(r"тыс|тыщ|сотк|десятк|полтин", fragment)
-                else 0
-            )
-            return (
-                (1e6 if unit_kind == 2 else 1e3 if unit_kind == 1 else 0),
-                unit_kind,
-                0,
-            )
+    match = re.search(NUMBER_PATTERN, fragment)
+    is_word = WORD_AMOUNT.match(fragment)
+    if not match:
+        if is_word and re.match(r"мил|лям|лимон|миль|полмил", fragment):
+            return 1e6, 2, 0
+        if is_word and re.match(r"тыс|тыщ|сотк|десятк|полтин", fragment):
+            return 1e3, 1, 0
         return 0, 0, 0
-    number = number_match[0]
-    digits = re.sub(r"\s+", "", number)
-    if re.search(r"[.,]", digits):
-        number_parts = re.split(r"[.,]", digits)
-        if len(number_parts) > 2 or len(number_parts[-1]) == 3:
-            digits = "".join(number_parts)
-        else:
-            digits = ".".join(number_parts)
+
+    digits = re.sub(r"\s+", "", match[0])
+    parts = re.split(r"[.,]", digits)
+    if len(parts) > 1:
+        separator = "" if len(parts) > 2 or len(parts[-1]) == 3 else "."
+        digits = separator.join(parts)
     try:
-        number_value = float(digits)
+        value = float(digits)
     except ValueError:
-        number_value = float(DIGIT_RUN.search(digits)[0])
-    unit = fragment[number_match.end() :].strip(" .")
+        value = float(DIGIT_RUN.search(digits)[0])
+
+    unit = fragment[match.end():].strip(" .")
+    kind = 0
     if re.match(r"(?:м(?:л|ил|[. ])|лям|лимон|м\b|кк)", unit) or (
-        word_match and re.match(r"мил|лям|лимон", fragment)
+        is_word and re.match(r"мил|лям|лимон", fragment)
     ):
-        unit_kind = 2
+        kind = 2
     elif re.match(r"(?:т|к\b|k\b)", unit):
-        unit_kind = 1
+        kind = 1
     elif re.match(r"(?:р|₽|\$|€)", unit):
-        unit_kind = 3
-    amount = min(number_value, 1e15) * (
-        1000 if unit_kind == 1 else 1e6 if unit_kind == 2 else 1
-    )
-    return amount, unit_kind, number_value
+        kind = 3
+    return min(value, 1e15) * (1, 1000, 1e6, 1)[kind], kind, value
 
 
 def log_amount(amount):
@@ -254,295 +212,146 @@ VERTICALS = ["Goods", "Transport", "Realty", "Services"]
 
 
 def conversation_features(messages, vertical):
-    messages_text = [m["text"] or "" for m in messages]
-    sides = [bool(m["side"]) for m in messages]
-    normalized = [normalize(s) for s in messages_text]
-    message_spans = [extract_spans(s) for s in messages_text]
-    message_amounts = [
-        [price_value(raw[start:end]) for start, end, anchor, kind in spans]
-        for raw, spans in zip(messages_text, message_spans)
+    texts = [m["text"] or "" for m in messages]
+    normalized = [normalize(text) for text in texts]
+    spans = [extract_spans(text) for text in texts]
+    amounts = [
+        [price_value(text[start:end]) for start, end, _, _ in turns]
+        for text, turns in zip(texts, spans)
     ]
-    buyer_candidates = [
-        (message_idx, start, end, anchor, kind, candidate_value)
-        for message_idx, (spans, amounts) in enumerate(
-            zip(message_spans, message_amounts)
-        )
-        if not sides[message_idx]
-        for (start, end, anchor, kind), candidate_value in zip(spans, amounts)
+    buyers = [i for i, message in enumerate(messages) if not message["side"]]
+    sellers = [i for i, message in enumerate(messages) if message["side"]]
+    buyer_order = {message: i for i, message in enumerate(buyers)}
+    candidates = [
+        (i, start, end, anchor, kind, value)
+        for i in buyers
+        for (start, end, anchor, kind), value in zip(spans[i], amounts[i])
     ]
-    buyers = [message_idx for message_idx, s in enumerate(sides) if not s]
-    sellers = [message_idx for message_idx, s in enumerate(sides) if s]
-    buyer_groups = sorted(
-        {(message_idx, anchor) for message_idx, _, _, anchor, _, _ in buyer_candidates}
-    )
-    anchor_order = {key: position for position, key in enumerate(buyer_groups)}
-    anchor_counts = Counter(
-        (message_idx, anchor)
-        for message_idx, start, end, anchor, kind, candidate_value in buyer_candidates
-    )
-    fragment_counts = Counter(
-        messages_text[message_idx][start:end].lower()
-        for message_idx, start, end, anchor, kind, candidate_value in buyer_candidates
-    )
-    number_anchors = {
-        (candidate_value[2], message_idx, anchor)
-        for message_idx, _, _, anchor, _, candidate_value in buyer_candidates
-    }
-    number_repetitions = Counter(number for number, _, _ in number_anchors)
-    variants_by_anchor = defaultdict(list)
-    for message_idx, start, end, anchor, kind, candidate_value in buyer_candidates:
-        variants_by_anchor[message_idx, anchor].append(
-            (start, end, kind, candidate_value)
-        )
-    combined = " | ".join(
-        normalized[message_idx][:400]
-        for message_idx in buyers
-        if message_spans[message_idx]
-    )[:1600]
-    for message_idx, start, end, anchor, kind, (
-        amount,
-        unit_kind,
-        number_value,
-    ) in buyer_candidates:
-        raw = messages_text[message_idx]
+    groups = defaultdict(list)
+    for i, start, end, anchor, _, value in candidates:
+        groups[i, anchor].append((start, end, value))
+    anchor_order = {anchor: i for i, anchor in enumerate(sorted(groups))}
+    repeats = Counter(texts[i][start:end].lower() for i, start, end, *_ in candidates)
+    numbers = {(i, anchor, value[2]) for i, _, _, anchor, _, value in candidates}
+    number_repeats = Counter(value for _, _, value in numbers)
+    anchors_per_turn = [len({anchor for _, _, anchor, _ in turn}) for turn in spans]
+    buyer_context = " | ".join(normalized[i][:400] for i in buyers if spans[i])[:1600]
+
+    for i, start, end, anchor, kind, (amount, unit, value) in candidates:
+        raw = texts[i]
         fragment = raw[start:end]
         left_raw, right_raw = raw[:start], raw[end:]
         left, right = normalize(left_raw), normalize(right_raw)
-        left_window, right_window = left_raw[-100:], right_raw[:100]
         left_clause = re.split(r"[!?\n;]|\.(?!\d)", left_raw)[-1][-160:]
         right_clause = re.split(r"[!?\n;]|(?<!\d)\.", right_raw)[0][:160]
-        local_clause = normalize(left_clause) + " __price__ " + normalize(right_clause)
+        clause = f"{normalize(left_clause)} __price__ {normalize(right_clause)}"
         digit_shape = re.sub(r"\d", "9", fragment.lower())
-        short_digit_shape = re.sub(r"\d+", "9", fragment.lower())
-        number_match = re.search(NUMBER_PATTERN, fragment)
-        suffix = fragment[number_match.end() :].lower().strip() if number_match else ""
+        short_shape = re.sub(r"\d+", "9", fragment.lower())
+        match = re.search(NUMBER_PATTERN, fragment)
+        suffix = fragment[match.end():].lower().strip() if match else ""
         head = re.search(r"[а-яa-zё]+", fragment, re.IGNORECASE)
-        earlier_sellers = [z for z in reversed(sellers) if z < message_idx]
-        later_sellers = [z for z in sellers if z > message_idx]
-        earlier_buyers = [z for z in reversed(buyers) if z < message_idx]
-        later_buyers = [z for z in buyers if z > message_idx]
-        prev_seller_idx = earlier_sellers[0] if earlier_sellers else -1
-        next_seller_idx = later_sellers[0] if later_sellers else -1
-        prev_buyer_idx = earlier_buyers[0] if earlier_buyers else -1
-        next_buyer_idx = later_buyers[0] if later_buyers else -1
-        prev_seller = normalized[prev_seller_idx][:240] if earlier_sellers else ""
-        next_seller = normalized[next_seller_idx][:240] if later_sellers else ""
-        prev_buyer = normalized[prev_buyer_idx][:220] if earlier_buyers else ""
-        next_buyer = normalized[next_buyer_idx][:220] if later_buyers else ""
-        following_seller = (
-            normalized[later_sellers[1]][:180]
-            if len(later_sellers) > 1 and later_sellers[1] - message_idx < 6
-            else ""
-        )
-        prior_seller = (
-            normalized[earlier_sellers[1]][:150]
-            if len(earlier_sellers) > 1 and message_idx - earlier_sellers[1] < 6
-            else ""
-        )
-        after_ranges = bool(
-            re.search(r"(?:-|−|–|—|/|\bдо|\bили)\s*$", left_raw)
-        ) and bool(
+
+        buyer_pos = buyer_order[i]
+        seller_pos = bisect_left(sellers, i)
+        prev_buyer = buyers[buyer_pos - 1] if buyer_pos else -1
+        next_buyer = buyers[buyer_pos + 1] if buyer_pos + 1 < len(buyers) else -1
+        prev_seller = sellers[seller_pos - 1] if seller_pos else -1
+        next_seller = sellers[seller_pos] if seller_pos < len(sellers) else -1
+        nearby = (prev_seller, next_seller, prev_buyer, next_buyer)
+        prev_s, next_s, prev_b, next_b = [
+            normalized[index][:limit] if index >= 0 else ""
+            for index, limit in zip(nearby, (240, 240, 220, 220))
+        ]
+        prior_s = ""
+        if seller_pos >= 2 and i - sellers[seller_pos - 2] < 6:
+            prior_s = normalized[sellers[seller_pos - 2]][:150]
+        following_s = ""
+        if seller_pos + 1 < len(sellers) and sellers[seller_pos + 1] - i < 6:
+            following_s = normalized[sellers[seller_pos + 1]][:180]
+
+        key = (i, anchor)
+        variants = groups[key]
+        same_start = [(stop, number) for first, stop, number in variants if first == start]
+        other_groups = [group for other, group in groups.items() if other != key]
+        other_amounts = [number for group in other_groups for _, _, number in group]
+        after_range = bool(re.search(r"(?:-|−|–|—|/|\bдо|\bили)\s*$", left_raw)) and bool(
             re.search(r"\d+[\s–—−\-/]*\s*$", left_raw)
             or re.search(r"\d\s*(?:к|т|тыс\.?|млн)?\s+до\s*$", left_raw, re.IGNORECASE)
         )
-        before_ranges = bool(RANGE_SEPARATOR.match(right_raw)) or bool(
-            RANGE_SEPARATOR.match(raw[variants_by_anchor[message_idx, anchor][-1][1] :])
+        before_range = bool(
+            RANGE_SEPARATOR.match(right_raw) or RANGE_SEPARATOR.match(raw[variants[-1][1]:])
         )
-        variants = variants_by_anchor[message_idx, anchor]
-        same_start_values = [
-            candidate_value
-            for variant_start, variant_end, variant_kind, candidate_value in variants
-            if variant_start == start
-        ]
-        other_values = [
-            candidate_value
-            for z, variant_start, variant_end, variant_anchor, variant_kind, candidate_value in buyer_candidates
-            if (z, variant_anchor) != (message_idx, anchor)
-        ]
+        n_messages, length = len(texts), len(raw)
+        log_price, log_value = log_amount(amount), log_amount(value)
         numeric = [
-            VERTICALS.index(vertical),
-            len(messages_text),
-            len(buyers),
-            len(sellers),
-            len(raw),
-            len(left),
-            len(right),
-            message_idx,
-            message_idx / max(1, len(messages_text) - 1),
-            buyers.index(message_idx),
-            len(buyers) - buyers.index(message_idx) - 1,
-            start,
-            end,
-            len(fragment),
-            start / max(len(raw), 1),
-            end / max(len(raw), 1),
-            fragment.count(" "),
-            fragment.count("."),
-            fragment.count(","),
-            len(suffix),
-            sum(c.isdigit() for c in fragment),
-            fragment[-1] == ".",
-            fragment[-1].isdigit(),
-            fragment[-1].isalpha(),
-            fragment[-1] in "₽€$",
-            fragment[0].isdigit(),
-            fragment.isupper(),
-            unit_kind,
-            kind,
-            log_amount(amount),
-            log_amount(number_value),
-            number_value % 100 == 0,
-            number_value % 10 == 0,
-            number_value % 5 == 0,
-            number_value % 1 == 0,
-            amount % 1000 == 0,
-            after_ranges,
-            before_ranges,
+            VERTICALS.index(vertical), n_messages, len(buyers), len(sellers),
+            length, len(left), len(right), i, i / max(1, n_messages - 1),
+            buyer_pos, len(buyers) - buyer_pos - 1, start, end, len(fragment),
+            start / max(length, 1), end / max(length, 1),
+            *(fragment.count(mark) for mark in " .,"),
+            len(suffix), sum(c.isdigit() for c in fragment),
+            fragment[-1] == ".", fragment[-1].isdigit(), fragment[-1].isalpha(),
+            fragment[-1] in "₽€$", fragment[0].isdigit(), fragment.isupper(),
+            unit, kind, log_price, log_value,
+            *(value % step == 0 for step in (100, 10, 5, 1)),
+            amount % 1000 == 0, after_range, before_range,
             bool(left_raw and left_raw[-1].isalnum()),
             bool(right_raw and right_raw[0].isalnum()),
-            bool(re.match(r"\s*[?]", right_raw)),
-            bool(re.match(r"\s*[.,!;]", right_raw)),
-            bool(re.match(r"\s*$", right_raw)),
+            *(bool(re.match(pattern, right_raw)) for pattern in (r"\s*[?]", r"\s*[.,!;]", r"\s*$")),
             bool(re.match(r"^\s*$", left_raw)),
-            len(WORD_TOKEN.findall(left)),
-            len(WORD_TOKEN.findall(right)),
+            len(WORD_TOKEN.findall(left)), len(WORD_TOKEN.findall(right)),
             len(WORD_TOKEN.findall(GREETING_WORDS.sub("", left + " " + right))),
-            sum(x.isdigit() for x in left_window),
-            sum(x.isdigit() for x in right_window),
-            len(buyer_candidates),
-            len(buyer_groups),
-            anchor_order[message_idx, anchor],
-            len(buyer_groups) - anchor_order[message_idx, anchor] - 1,
-            len(message_spans[message_idx]),
-            len(
-                {
-                    variant_anchor
-                    for variant_start, variant_end, variant_anchor, variant_kind in message_spans[
-                        message_idx
-                    ]
-                }
-            ),
-            anchor_counts[message_idx, anchor],
-            fragment_counts[fragment.lower()],
-            number_repetitions[number_value],
-            end
-            == max(
-                variant_end
-                for variant_start, variant_end, variant_kind, candidate_value in variants
-            ),
-            start
-            == min(
-                variant_start
-                for variant_start, variant_end, variant_kind, candidate_value in variants
-            ),
-            sum(
-                variant_end > end
-                for variant_start, variant_end, variant_kind, candidate_value in variants
-                if variant_start == start
-            ),
-            log_amount(max(candidate_value[0] for candidate_value in same_start_values))
-            - log_amount(amount),
-            log_amount(
-                max((candidate_value[0] for candidate_value in other_values), default=0)
-            )
-            - log_amount(amount),
-            log_amount(
-                max((candidate_value[2] for candidate_value in other_values), default=0)
-            )
-            - log_amount(number_value),
-            sum(
-                any(
-                    candidate_value[0] > amount and candidate_value[0] > 0
-                    for _, _, _, candidate_value in variants
-                )
-                for key, variants in variants_by_anchor.items()
-                if key != (message_idx, anchor)
-            ),
-            prev_seller_idx >= 0,
-            next_seller_idx >= 0,
-            message_idx - prev_seller_idx if earlier_sellers else -1,
-            next_seller_idx - message_idx if later_sellers else -1,
-            len(prev_seller),
-            len(next_seller),
-            len(prev_buyer),
-            len(next_buyer),
-            prev_seller_idx == message_idx - 1,
-            next_seller_idx == message_idx + 1,
-            "<VOICE>" in raw,
-            "подробности" in raw.lower(),
-            len(WORD_TOKEN.findall(prev_seller)),
-            len(WORD_TOKEN.findall(next_seller)),
+            sum(c.isdigit() for c in left_raw[-100:]), sum(c.isdigit() for c in right_raw[:100]),
+            len(candidates), len(groups), anchor_order[key], len(groups) - anchor_order[key] - 1,
+            len(spans[i]), anchors_per_turn[i], len(variants), repeats[fragment.lower()],
+            number_repeats[value], end == max(stop for _, stop, _ in variants),
+            start == min(first for first, _, _ in variants),
+            sum(stop > end for stop, _ in same_start),
+            log_amount(max(number[0] for _, number in same_start)) - log_price,
+            log_amount(max((number[0] for number in other_amounts), default=0)) - log_price,
+            log_amount(max((number[2] for number in other_amounts), default=0)) - log_value,
+            sum(any(number[0] > max(0, amount) for _, _, number in group) for group in other_groups),
+            prev_seller >= 0, next_seller >= 0,
+            i - prev_seller if prev_seller >= 0 else -1,
+            next_seller - i if next_seller >= 0 else -1,
+            len(prev_s), len(next_s), len(prev_b), len(next_b),
+            prev_seller == i - 1, next_seller == i + 1,
+            "<VOICE>" in raw, "подробности" in raw.lower(),
+            len(WORD_TOKEN.findall(prev_s)), len(WORD_TOKEN.findall(next_s))
         ]
-        for other in (prev_seller_idx, next_seller_idx, prev_buyer_idx, next_buyer_idx):
-            turn_amounts = message_amounts[other] if other >= 0 else []
-            amount_gaps = [
-                log_amount(candidate_value[0]) - log_amount(amount)
-                for candidate_value in turn_amounts
-            ]
-            numeric.extend(
-                (
-                    len(turn_amounts),
-                    min((abs(z) for z in amount_gaps), default=-1),
-                    min(amount_gaps, default=-99),
-                    max(amount_gaps, default=-99),
-                    any(
-                        candidate_value[0] == amount and amount > 0
-                        for candidate_value in turn_amounts
-                    ),
-                    any(
-                        candidate_value[2] == number_value and number_value > 0
-                        for candidate_value in turn_amounts
-                    ),
-                    log_amount(
-                        max(
-                            (candidate_value[2] for candidate_value in turn_amounts),
-                            default=0,
-                        )
-                    )
-                    - log_amount(number_value),
-                )
-            )
-        for s in (
-            left[-125:],
-            right[:125],
-            prev_seller,
-            next_seller,
-            prev_buyer,
-            next_buyer,
-        ):
-            numeric.extend(bool(pat.search(s)) for pat in PATTERNS)
-        suffix_near = normalize(right_raw[:24])
-        leftword = WORD_TOKEN.findall(left[-50:])
-        rightword = WORD_TOKEN.findall(right[:50])
+        for index in nearby:
+            turn_amounts = amounts[index] if index >= 0 else []
+            gaps = [log_amount(number[0]) - log_price for number in turn_amounts]
+            numeric.extend([
+                len(turn_amounts), min(map(abs, gaps), default=-1),
+                min(gaps, default=-99), max(gaps, default=-99),
+                amount > 0 and any(number[0] == amount for number in turn_amounts),
+                value > 0 and any(number[2] == value for number in turn_amounts),
+                log_amount(max((number[2] for number in turn_amounts), default=0)) - log_value,
+            ])
+        for context in (left[-125:], right[:125], prev_s, next_s, prev_b, next_b):
+            numeric.extend(bool(pattern.search(context)) for pattern in PATTERNS)
+
+        left_words = WORD_TOKEN.findall(left[-50:])
+        right_words = WORD_TOKEN.findall(right[:50])
         categories = [
-            vertical,
-            digit_shape,
-            short_digit_shape,
-            suffix,
-            head[0].lower() if head else "",
-            leftword[-1] if leftword else "",
-            rightword[0] if rightword else "",
-            left[-1:] or "_",
-            right[:1] or "_",
-            fragment[-1] if not fragment[-1].isdigit() else "#",
-            str(int(number_value))[-2:] if number_value < 1e15 else "_",
+            vertical, digit_shape, short_shape, suffix, head[0].lower() if head else "",
+            left_words[-1] if left_words else "", right_words[0] if right_words else "",
+            left[-1:] or "_", right[:1] or "_",
+            "#" if fragment[-1].isdigit() else fragment[-1],
+            str(int(value))[-2:] if value < 1e15 else "_",
         ]
-        marked_shape = " __shape_" + normalize(fragment) + " "
-        text_local = left[-180:] + " __price__ " + right[:180]
-        text_shape = left[-100:] + marked_shape + right[:115]
-        text_reply = f" {prev_seller} __buyer__ {left[-100:]} __price__ {right[:150]} __seller__ {next_seller} "
-        text_adj = f" {prev_seller} {prior_seller} __next__ {next_seller} {following_seller} __buyeradj__ {prev_buyer} __next__ {next_buyer} "
-        texts = [
-            text_local,
-            text_shape,
-            text_reply,
-            text_adj,
-            combined,
-            left[-26:] + " | " + digit_shape + " | " + right[:27],
-            vertical.lower() + " " + local_clause,
-            f"{digit_shape} | {left[-12:]} | {suffix_near}",
+        contexts = [
+            f"{left[-180:]} __price__ {right[:180]}",
+            f"{left[-100:]} __shape_{normalize(fragment)} {right[:115]}",
+            f" {prev_s} __buyer__ {left[-100:]} __price__ {right[:150]} __seller__ {next_s} ",
+            f" {prev_s} {prior_s} __next__ {next_s} {following_s} __buyeradj__ {prev_b} __next__ {next_b} ",
+            buyer_context,
+            f"{left[-26:]} | {digit_shape} | {right[:27]}",
+            f"{vertical.lower()} {clause}",
+            f"{digit_shape} | {left[-12:]} | {normalize(right_raw[:24])}",
         ]
-        yield (message_idx, anchor, start, end, fragment), numeric, categories, texts
+        yield (i, anchor, start, end, fragment), numeric, categories, contexts
 
 
 @dataclass
@@ -764,253 +573,143 @@ def fit_classic(data, features, training_rows, validation_rows=None, threads=2):
 MODEL_NAME = "cointegrated/rubert-tiny2"
 
 
-def encode_candidates(data, model_name=MODEL_NAME, threads=2):
+def encode_candidates(data, model_name, threads):
     import torch
     from transformers import AutoModel, AutoTokenizer
 
     torch.set_num_threads(threads)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    encoder = (
-        AutoModel.from_pretrained(model_name, add_pooling_layer=False).to(device).eval()
-    )
-    local_contexts, seller_contexts = data.contexts[0], data.contexts[2]
-    vertical_prefix = {
-        "Goods": "товар",
-        "Transport": "транспорт",
-        "Realty": "недвижимость",
-        "Services": "услуги",
-    }
-    vert_ids = {
-        key: tokenizer.encode(value, add_special_tokens=False)
-        for key, value in vertical_prefix.items()
+    encoder = AutoModel.from_pretrained(model_name, add_pooling_layer=False).to(device).eval()
+    vertical_words = dict(zip(VERTICALS, ["товар", "транспорт", "недвижимость", "услуги"]))
+    vertical_tokens = {
+        name: tokenizer.encode(word, add_special_tokens=False)
+        for name, word in vertical_words.items()
     }
     texts = []
-    for i, marked in enumerate(local_contexts):
-        before, _, after = marked.partition("__price__")
-        prev_seller, _, rest = seller_contexts[i].partition("__buyer__")
+    for local, replies, span in zip(data.contexts[0], data.contexts[2], data.spans):
+        before, _, after = local.partition("__price__")
+        seller, _, rest = replies.partition("__buyer__")
         _, _, next_seller = rest.rpartition("__seller__")
-        shape = "".join(
-            "#" if char.isdigit() else char for char in data.spans[i][-1].lower()
-        )
-        texts.append(
-            (before[-100:], after[:100], prev_seller[:66], next_seller[:66], shape)
-        )
-    columns = list(zip(*texts))
-    ids = []
-    for column in columns:
-        ids.append(
-            tokenizer(list(column), add_special_tokens=False, verbose=False).input_ids
-        )
-    seq_to_index = {}
-    sequences = []
-    positions = []
-    inverse = []
-    cls, sep, mask = (
-        tokenizer.cls_token_id,
-        tokenizer.sep_token_id,
-        tokenizer.mask_token_id,
-    )
-    for i, (before, after, prev, nxt, shape) in enumerate(zip(*ids)):
-        prefix = (
-            [cls] + vert_ids[data.categories[i, 0]] + prev[:7] + [sep] + before[-13:]
-        )
-        seq = tuple(prefix + [mask] + shape[:7] + after[:13] + [sep] + nxt[:8] + [sep])
-        index = seq_to_index.get(seq)
-        if index is None:
-            index = len(sequences)
-            seq_to_index[seq] = index
-            sequences.append(seq)
-            positions.append(len(prefix))
-        inverse.append(index)
+        shape = "".join("#" if char.isdigit() else char for char in span[-1].lower())
+        texts.append((before[-100:], after[:100], seller[:66], next_seller[:66], shape))
 
-    width = encoder.config.hidden_size
-    vectors = np.zeros((len(sequences), 2 * width), dtype=np.float32)
-    order = np.argsort([len(seq) for seq in sequences], kind="stable")
+    tokens = [
+        tokenizer(list(column), add_special_tokens=False, verbose=False).input_ids
+        for column in zip(*texts)
+    ]
+    cls, sep, mask = tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.mask_token_id
+    sequences, positions, indices, lookup = [], [], [], {}
+    for category, (before, after, prev, nxt, shape) in zip(data.categories[:, 0], zip(*tokens)):
+        prefix = [cls] + vertical_tokens[category] + prev[:7] + [sep] + before[-13:]
+        sequence = tuple(prefix + [mask] + shape[:7] + after[:13] + [sep] + nxt[:8] + [sep])
+        index = lookup.setdefault(sequence, len(sequences))
+        if index == len(sequences):
+            sequences.append(sequence)
+            positions.append(len(prefix))
+        indices.append(index)
+
+    vectors = np.zeros((len(sequences), 2 * encoder.config.hidden_size), dtype=np.float32)
+    order = np.argsort(list(map(len, sequences)), kind="stable")
     batch_size = 192 if device.type == "cuda" else 96
     with torch.inference_mode():
         for start in range(0, len(order), batch_size):
-            ix = order[start : start + batch_size]
+            rows = order[start:start + batch_size]
             inputs = tokenizer.pad(
-                {"input_ids": [list(sequences[i]) for i in ix]},
-                padding=True,
-                return_tensors="pt",
+                {"input_ids": [list(sequences[i]) for i in rows]},
+                padding=True, return_tensors="pt",
             ).to(device)
-            hidden = encoder(**inputs).last_hidden_state
-            mask_hidden = hidden[
-                torch.arange(len(ix), device=device),
-                torch.tensor([positions[i] for i in ix], device=device),
-            ]
-            cls_hidden = hidden[:, 0]
-            vectors[ix] = torch.cat((mask_hidden, cls_hidden), dim=1).cpu().numpy()
-            if start and start % (batch_size * 80) == 0:
-                print(f"RuBERT: {start:,} / {len(order):,}", flush=True)
-    return vectors[np.asarray(inverse)]
+            states = encoder(**inputs).last_hidden_state
+            mask_positions = torch.tensor([positions[i] for i in rows], device=device)
+            masked = states[torch.arange(len(rows), device=device), mask_positions]
+            vectors[rows] = torch.cat((masked, states[:, 0]), dim=1).cpu().numpy()
+    return vectors[np.asarray(indices)]
 
 
-def head_predictions(vectors, features, labels, train_mask, threads=2, seed=201):
+def fit_neural(vectors, features, labels, train_mask, threads):
     import torch
     from torch import nn
 
     torch.set_num_threads(threads)
-    torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    columns = np.column_stack((vectors, features))
-    scaler = StandardScaler()
-    scaler.fit(columns[train_mask])
-    arr = scaler.transform(columns).clip(-8, 8).astype(np.float32)
-    content = torch.as_tensor(arr, device=device)
+    matrix = np.column_stack((vectors, features))
+    scaler = StandardScaler().fit(matrix[train_mask])
+    scaled = scaler.transform(matrix).clip(-8, 8).astype(np.float32)
+    inputs = torch.as_tensor(scaled, device=device)
     target = torch.as_tensor(labels.astype(np.float32), device=device)
     train = np.flatnonzero(train_mask)
 
-    model = nn.Sequential(
-        nn.Dropout(0.10),
-        nn.Linear(arr.shape[1], 192),
-        nn.LayerNorm(192),
-        nn.GELU(),
-        nn.Dropout(0.30),
-        nn.Linear(192, 64),
-        nn.GELU(),
-        nn.Dropout(0.20),
-        nn.Linear(64, 1),
-    ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0012, weight_decay=0.025)
-    criterion = nn.BCEWithLogitsLoss()
     predictions = []
-    for epoch in range(12):
-        model.train()
-        for ids in np.array_split(
-            rng.permutation(train), int(np.ceil(len(train) / 256))
-        ):
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(content[ids]).squeeze(1)
-            loss = criterion(logits, target[ids])
-            loss.backward()
-            optimizer.step()
-        if epoch in (5, 8, 11):
-            model.eval()
-            with torch.inference_mode():
-                scores = torch.cat(
-                    [model(x).squeeze(1).sigmoid() for x in content.split(1024)]
-                )
-                predictions.append(scores.cpu().numpy())
+    for seed in (261, 433):
+        torch.manual_seed(seed)
+        rng = np.random.default_rng(seed)
+        model = nn.Sequential(
+            nn.Dropout(.10), nn.Linear(inputs.shape[1], 192),
+            nn.LayerNorm(192), nn.GELU(), nn.Dropout(.30),
+            nn.Linear(192, 64), nn.GELU(), nn.Dropout(.20), nn.Linear(64, 1)
+        ).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=.0012, weight_decay=.025)
+        criterion = nn.BCEWithLogitsLoss()
+        snapshots = []
+        for epoch in range(12):
+            model.train()
+            batches = np.array_split(rng.permutation(train), int(np.ceil(len(train) / 256)))
+            for batch in batches:
+                optimizer.zero_grad(set_to_none=True)
+                loss = criterion(model(inputs[batch]).squeeze(1), target[batch])
+                loss.backward()
+                optimizer.step()
+            if epoch in (5, 8, 11):
+                model.eval()
+                with torch.inference_mode():
+                    scores = torch.cat([model(x).squeeze(1).sigmoid() for x in inputs.split(1024)])
+                    snapshots.append(scores.cpu().numpy())
+        predictions.append(np.mean(snapshots, axis=0))
     return np.mean(predictions, axis=0)
 
 
-def nearest_price_scores(data, vectors, training_rows, prediction_rows):
+def quality_scores(data, base_scores, vectors, training_rows, prediction_rows):
+    scores = base_scores.copy()
+    verticals = data.categories[:, 0]
+    suffix, notation = data.categories[:, 3], data.categories[:, 2]
     with threadpool_limits(limits=1):
         pca = PCA(n_components=128, svd_solver="randomized", random_state=427)
-        pca.fit(vectors[training_rows])
-        embeddings = normalize_embeddings(pca.transform(vectors))
-        scores = np.zeros(len(vectors), dtype=np.float32)
-        suffix = data.categories[:, 3]
-        notation = data.categories[:, 2]
-
+        embeddings = normalize_embeddings(pca.fit(vectors[training_rows]).transform(vectors))
         for vertical in ("Goods", "Services"):
-            same_category = data.categories[:, 0] == vertical
-            reference = np.flatnonzero(training_rows & same_category)
-            queries = np.flatnonzero(prediction_rows & same_category)
-            if not len(reference) or not len(queries):
+            reference = np.flatnonzero(training_rows & (verticals == vertical))
+            queries = np.flatnonzero(prediction_rows & (verticals == vertical))
+            if not len(reference):
                 continue
             reference_vectors = embeddings[reference]
-            reference_chats = data.chat_index[reference]
+            chats = data.chat_index[reference]
             labels = data.matches_target[reference]
             shortlist = min(64, len(reference))
 
             for start in range(0, len(queries), 128):
-                rows = queries[start : start + 128]
+                rows = queries[start:start + 128]
                 similarity = embeddings[rows] @ reference_vectors.T
                 similarity += 0.045 * (suffix[rows, None] == suffix[None, reference])
-                similarity += 0.025 * (
-                    notation[rows, None] == notation[None, reference]
-                )
-                neighbors = np.argpartition(similarity, -shortlist, axis=1)[
-                    :, -shortlist:
-                ]
-                for row, distances, nearby in zip(
-                    rows, similarity, neighbors, strict=True
-                ):
+                similarity += 0.025 * (notation[rows, None] == notation[None, reference])
+                neighbors = np.argpartition(similarity, -shortlist, axis=1)[:, -shortlist:]
+                scores_from_neighbors = np.empty(len(rows), dtype=np.float32)
+                for j, (distances, nearby) in enumerate(zip(similarity, neighbors, strict=True)):
                     ranked = nearby[np.argsort(-distances[nearby], kind="stable")]
-                    first_in_chat = np.unique(
-                        reference_chats[ranked], return_index=True
-                    )[1]
+                    first_in_chat = np.unique(chats[ranked], return_index=True)[1]
                     examples = ranked[np.sort(first_in_chat)[:22]]
-                    weights = np.exp(
-                        18 * (distances[examples] - distances[examples[0]])
-                    )
-                    scores[row] = np.average(labels[examples], weights=weights)
-    return scores
+                    weights = np.exp(18 * (distances[examples] - distances[examples[0]]))
+                    scores_from_neighbors[j] = np.average(labels[examples], weights=weights)
+                scores[rows] = 0.90 * base_scores[rows] + 0.10 * scores_from_neighbors
 
-
-def quality_scores(data, base_scores, vectors, training_rows, prediction_rows):
-    nearest = nearest_price_scores(data, vectors, training_rows, prediction_rows)
-    scores = base_scores.copy()
-    vertical = data.categories[:, 0]
-    with_neighbors = prediction_rows & np.isin(vertical, ["Goods", "Services"])
-    scores[with_neighbors] = (
-        0.90 * base_scores[with_neighbors] + 0.10 * nearest[with_neighbors]
-    )
-
-    realty_rows = np.flatnonzero(prediction_rows & (vertical == "Realty"))
+    realty = np.flatnonzero(prediction_rows & (verticals == "Realty"))
     price_groups = {}
-    groups = np.array(
-        [
-            price_groups.setdefault(
-                (data.chat_index[row], data.spans[row][-1]), len(price_groups)
-            )
-            for row in realty_rows
-        ],
-        dtype=int,
-    )
-    realty_scores = base_scores[realty_rows]
+    groups = []
+    for row in realty:
+        key = (data.chat_index[row], data.spans[row][-1])
+        groups.append(price_groups.setdefault(key, len(price_groups)))
+    realty_scores = base_scores[realty]
     repeated = np.bincount(groups, weights=realty_scores)[groups] - realty_scores
-    scores[realty_rows] += 0.12 * (1 - realty_scores) * np.clip(repeated, 0, 0.75)
+    scores[realty] += 0.12 * (1 - realty_scores) * np.clip(repeated, 0, 0.75)
     return scores
-
-
-BUDGET_QUESTION = re.compile(
-    r"\b(?:како(?:й|го|му)|на каку(?:ю|ю сумму)|сколько|в как(?:ой|ую))\s+"
-    r"(?:\w+\s+){0,4}(?:бюджет\w*|сумм\w*|рассчитыва\w*|готов\w*\s+(?:заплатить|потратить))|"
-    r"\bбюджет\s+како(?:й|го)|\bсколько\s+готов\w*\s+(?:дать|заплатить|потратить)",
-    re.IGNORECASE,
-)
-NO_ANSWER = re.compile(
-    r"\b(?:не знаю|не определил\w*|затрудняюсь|а у вас|сколько у вас|скажет\w*)\b",
-    re.IGNORECASE,
-)
-BUDGET_REPLY_START = re.compile(
-    r"^\s*(?:(?:ну|думаю|до|около|где-то|примерно|для начала|максимум|пока|за)\s+){0,5}$",
-    re.IGNORECASE,
-)
-
-
-def budget_reply_scores(data, scores, split, filepath):
-    with filepath.open(encoding="utf-8", newline="") as f:
-        rows = {
-            r["chat_id"]: json.loads(r["payload"])
-            for r in csv.DictReader(f)
-            if r["vertical"] == "Services"
-        }
-    result = np.zeros(len(data.spans), dtype=bool)
-    for k in np.flatnonzero(
-        data.rows_for(split) & (data.categories[:, 0] == "Services")
-    ):
-        message, _, start, _, _ = data.spans[k]
-        turns = rows[data.chats[data.chat_index[k]][1]]
-        if (
-            message == 0
-            or not turns[message - 1]["side"]
-            or not BUDGET_QUESTION.search(turns[message - 1]["text"])
-        ):
-            continue
-        reply = turns[message]["text"]
-        if NO_ANSWER.search(reply) or not BUDGET_REPLY_START.fullmatch(reply[:start]):
-            continue
-        result[k] = True
-    adjusted = scores.copy()
-    adjusted[result] += 0.20 * (1 - adjusted[result])
-    return adjusted
 
 
 NONE = "NONE"
@@ -1042,51 +741,26 @@ def apply_thresholds(dialogs, thresholds):
     return dialogs["fragment"].where(dialogs["score"] >= cutoff, NONE)
 
 
-def exact_f1(target, predicted):
-    predicted_price = predicted != NONE
-    exact = int((predicted_price & (predicted == target)).sum())
-    predicted_count = int(predicted_price.sum())
-    true_count = int((target != NONE).sum())
-    return (
-        2 * exact / max(1, predicted_count + true_count),
-        exact,
-        predicted_count,
-        true_count,
-    )
-
-
-def evaluate(dialogs, thresholds):
-    predictions = apply_thresholds(dialogs, thresholds)
-    rows = []
-    for vertical in VERTICALS:
-        selected = dialogs["vertical"] == vertical
-        result = exact_f1(dialogs.loc[selected, "target"], predictions[selected])
-        rows.append((vertical, *result, thresholds[vertical]))
-    return pd.DataFrame(rows, columns=["vertical", "F1", "C", "P", "T", "threshold"])
-
-
 def tune_thresholds(dialogs):
-    thresholds = {}
+    thresholds, results = {}, []
     for vertical in VERTICALS:
         group = dialogs.loc[dialogs["vertical"] == vertical]
         accept = group["score"].to_numpy()[None, :] >= THRESHOLDS[:, None]
-        exact = (
-            (group["fragment"] == group["target"]) & (group["target"] != NONE)
-        ).to_numpy()
-        true_count = (group["target"] != NONE).sum()
-        scores = (
-            2
-            * (accept & exact).sum(axis=1)
-            / np.maximum(1, true_count + accept.sum(axis=1))
-        )
-        nearby = [scores[max(0, i - 3) : i + 4].mean() for i in range(len(THRESHOLDS))]
-        stable = 0.60 * scores + 0.40 * np.array(nearby)
+        has_price = group["target"] != NONE
+        exact = ((group["fragment"] == group["target"]) & has_price).to_numpy()
+        true = has_price.sum()
+        predicted = accept.sum(axis=1)
+        correct = (accept & exact).sum(axis=1)
+        f1 = 2 * correct / np.maximum(1, true + predicted)
+        smoothed = np.array([f1[max(0, i - 3):i + 4].mean() for i in range(len(f1))])
+        stable = 0.60 * f1 + 0.40 * smoothed
         best = max(
             range(len(THRESHOLDS)),
-            key=lambda i: (stable[i], scores[i], -abs(THRESHOLDS[i] - 0.35)),
+            key=lambda i: (stable[i], f1[i], -abs(THRESHOLDS[i] - 0.35)),
         )
         thresholds[vertical] = float(THRESHOLDS[best])
-    return thresholds
+        results.append((vertical, f1[best], correct[best], predicted[best], true, THRESHOLDS[best]))
+    return thresholds, pd.DataFrame(results, columns=["vertical", "F1", "C", "P", "T", "threshold"])
 
 
 def write_submission(dialogs, thresholds, test_path, output_path):
@@ -1115,86 +789,36 @@ def write_submission(dialogs, thresholds, test_path, output_path):
     print(f"{output_path}: {len(predicted):,} предсказаний")
 
 
-def predict_scores(data, training_rows, validation_rows, vectors, threads, quality):
+def predict_scores(data, training_rows, validation_rows, vectors, threads):
     text, amount_index = text_scores(data, training_rows)
     features = add_text_features(data.numeric, text, data.chat_index, amount_index)
     classic = fit_classic(data, features, training_rows, validation_rows, threads)
-    if vectors is None:
-        return classic
-
-    neural = np.mean(
-        [
-            head_predictions(
-                vectors, features, data.matches_target, training_rows, threads, seed
-            )
-            for seed in (261, 433)
-        ],
-        axis=0,
-    )
+    neural = fit_neural(vectors, features, data.matches_target, training_rows, threads)
     scores = (classic + neural) / 2
-    if quality:
-        prediction_rows = (
-            validation_rows if validation_rows is not None else data.rows_for("test")
-        )
-        scores = quality_scores(data, scores, vectors, training_rows, prediction_rows)
-    return scores
+    prediction_rows = validation_rows if validation_rows is not None else data.rows_for("test")
+    return quality_scores(data, scores, vectors, training_rows, prediction_rows)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Собрать answer.csv для задания Авито."
-    )
-    parser.add_argument(
-        "data_dir", type=Path, help="Папка с train.csv, val.csv и test.csv"
-    )
-    parser.add_argument("--neural", action="store_true", help="Добавить RuBERT")
-    parser.add_argument(
-        "--quality", action="store_true", help="Запустить итоговый ансамбль"
-    )
-    parser.add_argument(
-        "--budget-reply", action="store_true", help="Учесть ответы на вопрос о бюджете"
-    )
+    parser = argparse.ArgumentParser(description="Собрать answer.csv для задания Авито.")
+    parser.add_argument("data_dir", type=Path, help="Папка с train.csv, val.csv и test.csv")
     parser.add_argument("--encoder", default=MODEL_NAME)
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
-    if args.budget_reply and not args.quality:
-        parser.error("--budget-reply используется вместе с --quality")
-
-    paths = {
-        split: args.data_dir / f"{split}.csv" for split in ("train", "val", "test")
-    }
-    for path in paths.values():
-        if not path.is_file():
-            raise FileNotFoundError(path)
-
+    paths = {split: args.data_dir / f"{split}.csv" for split in ("train", "val", "test")}
     data = load_candidates(paths)
-    vectors = None
-    if args.neural or args.quality:
-        vectors = encode_candidates(data, args.encoder, args.threads)
+    print(f"Кандидатов: {len(data.spans):,}. Считаем эмбеддинги RuBERT.", flush=True)
+    vectors = encode_candidates(data, args.encoder, args.threads)
 
-    validation_scores = predict_scores(
-        data,
-        data.rows_for("train"),
-        data.rows_for("val"),
-        vectors,
-        args.threads,
-        args.quality,
-    )
-    if args.budget_reply:
-        validation_scores = budget_reply_scores(
-            data, validation_scores, "val", paths["val"]
-        )
-    validation = dialogue_predictions(data, validation_scores, "val")
-    thresholds = tune_thresholds(validation)
-    report = evaluate(validation, thresholds)
+    print("Обучаем модели на train.csv.", flush=True)
+
+    validation = predict_scores(data, data.rows_for("train"), data.rows_for("val"), vectors, args.threads)
+    thresholds, report = tune_thresholds(dialogue_predictions(data, validation, "val"))
     print(report.to_string(index=False))
     print(f"Макро-F1 на val.csv: {report['F1'].mean():.5f}")
 
-    test_scores = predict_scores(
-        data, data.rows_for("train", "val"), None, vectors, args.threads, args.quality
-    )
-    if args.budget_reply:
-        test_scores = budget_reply_scores(data, test_scores, "test", paths["test"])
+    print("Обучаем модели на train.csv и val.csv для предсказаний на тесте.", flush=True)
+    test_scores = predict_scores(data, data.rows_for("train", "val"), None, vectors, args.threads)
     test = dialogue_predictions(data, test_scores, "test")
     write_submission(test, thresholds, paths["test"], args.data_dir / "answer.csv")
 
